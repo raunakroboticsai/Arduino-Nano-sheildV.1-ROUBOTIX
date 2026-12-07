@@ -1,0 +1,738 @@
+#include <SparkFun_TB6612.h>
+
+// ============================ TUNING ============================
+// Inhi values ko change karke test karo. Ek baar me ek hi cheez badlo.
+
+// ---------- FEATURE SWITCHES ----------
+// Sab 0 = bilkul purane working code jaisa line-follow, junction aur turn.
+// (Speed, suction, LED, path fix, boost, restart button phir bhi naye wale hain.)
+// Pehle sab 0 pe dry run check karo. Phir EK-EK karke 1 karo aur test karo.
+#define NEW_PID     0           // 1 = 5-sensor PID + ramp + slowdown (oscillation control)
+#define NEW_TURNS   0           // 1 = sensor-based turns + brake pulse
+#define NEW_FT      0           // 1 = junction ke baad time-based aage chalna (FT_MS)
+#define FAST_ADC    0           // 1 = analogRead 7x fast. SIRF tab jab NEW_PID=1 aur NEW_FT=1 ho
+
+#define FT_ITER_DRY 180         // Purana FT=150 tha (220 speed pe). 180 speed pe zyada chahiye
+#define FT_ITER_RUN 150         // 220 speed pe (purana value)
+#define OLD_TURN_SPEED 100      // Purane turns ki speed (purane delays isi speed ke liye the)
+
+// ---------- 12s version ke baad ke naye tuning knobs ----------
+// Default values = bilkul 12s wale code jaisa behaviour. Ek-ek karke badlo.
+
+// Final run me turn-junction kis speed + FT pe cross ho.
+// Ab ye DRY se alag hai: dry run ki speed badhaoge to final run ki braking kharab nahi hogi.
+#define APPROACH_SPEED    180
+#define FT_ITER_APPROACH  180
+#define FT_MS_APPROACH    95    // sirf NEW_FT=1 me
+
+// Final run ke turns ki speed. Ghoomne ke blind delays apne aap speed ke hisaab se scale honge.
+// 100 = 12s wala. Phir 120 -> 140 -> 160 try karo.
+#define RUN_TURN_SPEED_OLD 100
+#define TURN_SETTLE_MS     50   // Turn ke baad rukna. Final run me 50 -> 30 -> 20 try karo
+#define OLD_KP      0.04        // Purane PID gains
+#define OLD_KD      0.05
+
+#define IMPELLER_PIN      11
+#define STATUS_LED        12    // Blink LED: + (lambi leg) pin 12 pe, - (chhoti leg) GND ya pin 11 pe
+#define BLINK_MS          250   // Blink speed
+#define IMPELLER_PWM_DRY  80    // Dry run suction
+#define IMPELLER_PWM_RUN  130   // Final run suction (220 speed pe grip ke liye). 120-170 tune karo
+
+#define DRY_SPEED   180         // Dry run line-follow speed
+#define DRY_TURN    140         // Dry run turn speed
+#define RUN_SPEED   220         // Final run line-follow speed
+#define RUN_TURN    170         // Final run turn speed
+
+#define FT_MS_DRY   95          // Junction ke baad aage chalne ka time (180 speed pe zyada time)
+#define FT_MS_RUN   80          // 220 speed pe
+
+// ---------- PID (oscillation control) ----------
+// Error ab 5 sensors ke weighted position se: -2000 (line sensor 0 pe) .. +2000 (sensor 4 pe)
+#define KP_DRY      0.035
+#define KD_DRY      0.30
+#define KP_RUN      0.035
+#define KD_RUN      0.40        // Zyada speed => zyada damping chahiye
+#define PID_DT_US   1000        // PID har 1ms pe update (fixed rate => Kd stable)
+
+// ---------- Straight boost (sirf final run) ----------
+// Dry run me har junction ke baad pehli seedhi line ka time record hota hai.
+// Final run me us line ke pehle BOOST_PCT% hisse pe BOOST_SPEED, baaki RUN_SPEED pe.
+#define BOOST_SPEED 255
+#define BOOST_PCT   55          // Junction pe overshoot ho to kam karo (40), safe ho to badhao (70)
+
+// ---------- Final run braking (turn wale junction pe aage na bhage) ----------
+// Jis junction pe L/R lena hai, wahan line dikhte hi:
+//   1) RUN_PREBRAKE_MS ke liye ulta pulse -> speed turant kam
+//   2) Junction cross DRY run ki speed + DRY ka FT pe (jo already sahi kaam karta hai)
+//   3) Turn se pehle TURN_HOLD_MS ka hard brake (TB6612 short brake) -> robot ekdum rukega
+#define RUN_PREBRAKE_MS  30     // Abhi bhi aage bhage -> badhao (40-60). Junction se pehle ruk jaye -> ghatao
+#define RUN_PREBRAKE_PWM 255    // Ulta pulse ki taakat (full)
+#define TURN_HOLD_MS     40     // Turn se pehle hard brake ka time
+#define BRAKE_ALL_EVENTS 0      // 1 = har corner/junction pe pre-brake (zyada safe, thoda slow)
+#define MAX_NODES   120
+
+#define SLOW_PCT    35          // Line center se door ho to speed max 35% tak kam (oscillation damp)
+#define RAMP_MS     150         // Turn/start ke baad speed dheere se full karo
+#define RAMP_MIN_PCT 60         // Ramp yahan se shuru (60% speed)
+
+#define BRAKE_MS    15          // Ulta pulse - turn se pehle/baad overshoot rokne ke liye (10-30)
+#define START_DELAY 300         // Start button ke baad wait (purana 1000ms - ye timer me count hota hai)
+#define CALIB_MS    3000        // Calibration spin time
+// ================================================================
+
+const int startButton = 9;
+
+bool l = 0;
+bool r = 0;
+bool s = 0;
+bool u = 0;
+bool x = 0;
+bool y = 0;
+int e = 0;
+
+bool leftOut = 0;
+bool rightOut = 0;
+int paths = 0;
+bool endFound = 0;
+
+int lsp = 150;
+int rsp = 150;
+int lfspeed = DRY_SPEED;
+int turnspeed = DRY_TURN;
+unsigned long ftMs = FT_MS_DRY;
+float Kp = KP_DRY;
+float Kd = KD_DRY;
+
+int lastError = 0;              // line kho jaye to last direction yaad rakhne ke liye
+int previousError = 0;
+bool pidReset = true;           // turn ke baad D-kick rokne ke liye
+unsigned long lastPidUs = 0;
+unsigned long rampStart = 0;
+
+// Path memory: har junction ka move + us tak pahunchne wali pehli seedhi line ka time (ms)
+char pathC[MAX_NODES];
+unsigned int pathT[MAX_NODES];
+unsigned char pathK[MAX_NODES]; // us junction se pehle kitne simple corners (L-mod) aate hain
+int cornerCount = 0;             // dry run: pichhle junction ke baad corners
+int pathLen = 0;
+
+unsigned long legStart = 0;     // junction se nikalne ka time
+unsigned long curLeg = 0;       // pehli seedhi line ka time
+bool legCaptured = false;
+unsigned long boostUntil = 0;   // is time tak BOOST_SPEED
+
+bool runActive = false;         // final run chal raha hai?
+bool abortRun = false;          // run ke beech button dabaya (restart)
+int ftIterNow = FT_ITER_DRY;     // abhi kitna FT (dry / run / approach)
+int oldTurnSpeed = OLD_TURN_SPEED;
+bool inJunction = false;       // checknode me junction cross ho raha hai
+
+// TB6612 pins
+#define AIN1 2
+#define BIN1 7
+#define AIN2 4
+#define BIN2 8
+#define PWMA 5
+#define PWMB 6
+#define STBY 9
+
+const int offsetA = 1;
+const int offsetB = 1;
+
+Motor motor1 = Motor(AIN1, AIN2, PWMA, offsetA, STBY);
+Motor motor2 = Motor(BIN1, BIN2, PWMB, offsetB, STBY);
+
+int minValues[8], maxValues[8], threshold[8];
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(9, INPUT_PULLUP);
+  pinMode(13, INPUT_PULLUP);
+  pinMode(2, OUTPUT);
+  pinMode(8, OUTPUT);
+  pinMode(13, OUTPUT);
+
+  pinMode(IMPELLER_PIN, OUTPUT);
+  analogWrite(IMPELLER_PIN, 0);
+
+  pinMode(STATUS_LED, OUTPUT);
+  digitalWrite(STATUS_LED, LOW);
+
+#if FAST_ADC
+  // ADC prescaler 128 -> 16 : analogRead ~112us se ~16us
+  ADCSRA = (ADCSRA & 0xF8) | 0x04;
+#endif
+}
+
+void setMode(int lineSpeed, int tSpeed, unsigned long ft, float kp, float kd) {
+  lfspeed = lineSpeed;
+  turnspeed = tSpeed;
+  ftMs = ft;
+  Kp = kp;
+  Kd = kd;
+}
+
+// ----------------- Impeller + LED helpers -----------------
+void impellerOn(int pwm) { analogWrite(IMPELLER_PIN, pwm); }
+void impellerOff()       { analogWrite(IMPELLER_PIN, 0); }
+
+// LED blink karta rahega jab tak start button na dabe
+void blinkUntilButton() {
+  impellerOff();                       // blink ke time suction hamesha off
+  unsigned long t = millis();
+  bool st = 0;
+  while (digitalRead(9)) {
+    if (millis() - t >= BLINK_MS) {
+      t = millis();
+      st = !st;
+      digitalWrite(STATUS_LED, st);
+    }
+  }
+  digitalWrite(STATUS_LED, LOW);
+}
+
+void loop() {
+
+  // ===================== CALIBRATION =====================
+  // Suction OFF rahega
+  impellerOff();
+  while (digitalRead(9)) {}
+  delay(1000);                 // calibration se pehle - ye timed nahi hai
+  calib();
+
+  // ======================= DRY RUN =======================
+  setMode(DRY_SPEED, DRY_TURN, FT_MS_DRY, KP_DRY, KD_DRY);
+  ftIterNow = FT_ITER_DRY;
+  oldTurnSpeed = OLD_TURN_SPEED;
+  while (digitalRead(9)) {}    // start button ka wait
+  impellerOn(IMPELLER_PWM_DRY); // button dabte hi suction ON (START_DELAY me spin-up ho jayega)
+  delay(START_DELAY);
+  startRamp();
+  legStart = millis();
+  legCaptured = false;
+  cornerCount = 0;
+
+  while (endFound == 0) {
+    linefollow();
+    // Junction ke baad pehla event (corner / junction / dead end) = pehli seedhi line khatam
+    if (!legCaptured) {
+      curLeg = millis() - legStart;
+      legCaptured = true;
+    }
+    checknode();
+    reposition();
+  }
+
+  impellerOff();               // dry run khatam -> suction OFF
+  botstop();
+
+  simplifyPath();
+
+  // ====================== ACTUAL RUN ======================
+  // Loop me hai: run khatam hone ke baad (ya beech me button dabake abort karke)
+  // phir start dabao to dobara final run. Path memory me rehta hai jab tak reset na ho.
+  setMode(RUN_SPEED, RUN_TURN, FT_MS_RUN, KP_RUN, KD_RUN);
+  ftIterNow = FT_ITER_RUN;
+  oldTurnSpeed = RUN_TURN_SPEED_OLD;
+  while (true) {
+    blinkUntilButton();          // dry run ke baad / finish ke baad LED blink
+    impellerOn(IMPELLER_PWM_RUN); // start dabte hi suction ON
+    delay(START_DELAY);
+    lightsoff();
+    startRamp();
+    runPath();
+    impellerOff();               // finish / abort pe suction OFF
+    botstop();
+    if (abortRun) {
+      while (!digitalRead(9)) {} // button chhodne ka wait
+      delay(50);
+    }
+  }
+}
+
+// Junction se nikalte hi: is seedhi line pe kitni der boost karna hai
+void setBoost(int i) {
+  unsigned long ms = (unsigned long)pathT[i] * DRY_SPEED / RUN_SPEED;  // 220 pe line jaldi khatam hogi
+  ms = ms * BOOST_PCT / 100;
+  boostUntil = millis() + ms;
+}
+
+void runPath() {
+  runActive = true;
+  abortRun = false;
+  for (int i = 0; i < pathLen; i++) {
+    char node = pathC[i];
+    setBoost(i);               // start / pichhle junction se nikalte hi boost
+    paths = 0;
+    bool turnHere = (node == 'L' || node == 'R');
+    int cornersSeen = 0;       // is junction se pehle kitne corners nikal chuke
+    while (paths < 2) {
+      linefollow();
+      boostUntil = 0;          // koi bhi event aaya -> boost band (safety)
+      if (abortRun) { runActive = false; return; }
+
+      // Dry run se pata hai ki junction se pehle kitne L-corners hain.
+      // Agar abhi corner aana baaki hai -> ye event corner hai -> turant brake.
+      bool cornerAhead = (cornersSeen < pathK[i]);
+      bool slowDown = turnHere || cornerAhead || BRAKE_ALL_EVENTS;
+      if (slowDown) {
+        preBrake();            // line dikhte hi speed kaat do
+        approachMode(true);    // junction dry-run speed pe cross karo
+      }
+      checknode();
+      if (slowDown) approachMode(false);
+      if (abortRun) { runActive = false; return; }
+
+      if (paths == 1) {
+        if (l || r) cornersSeen++;
+        hardBrake();           // simple corner: turn se pehle bhi brake
+        reposition();
+      }
+    }
+
+    switch (node) {
+      case 'L':
+        hardBrake();           // robot junction pe ruk jaye, phir turn
+        botleft();
+        break;
+
+      case 'S':
+        break;                 // straight junction pe rukna nahi
+
+      case 'R':
+        hardBrake();
+        botright();
+        break;
+
+      case 'E':
+        botstop();
+        impellerOff();           // end pe turant suction OFF
+        red();
+        runActive = false;
+        return;
+    }
+  }
+  runActive = false;
+}
+
+// ----------------- Final run braking -----------------
+// Ulta pulse: aage ki speed turant kam
+void preBrake() {
+  motor1.drive(-RUN_PREBRAKE_PWM);
+  motor2.drive(-RUN_PREBRAKE_PWM);
+  delay(RUN_PREBRAKE_MS);
+}
+
+// TB6612 short brake: robot wahi ruk jata hai (drive(0) sirf coast karta tha)
+void hardBrake() {
+  motor1.brake();
+  motor2.brake();
+  delay(TURN_HOLD_MS);
+}
+
+// Junction cross karte waqt dry run wali speed aur FT (jo already sahi tuned hai)
+void approachMode(bool on) {
+  if (on) {
+    lfspeed = APPROACH_SPEED;
+    ftMs = FT_MS_APPROACH;
+    ftIterNow = FT_ITER_APPROACH;
+  } else {
+    lfspeed = RUN_SPEED;
+    ftMs = FT_MS_RUN;
+    ftIterNow = FT_ITER_RUN;
+  }
+}
+
+// ----------------- Path memory -----------------
+void addNode(char c) {
+  if (pathLen < MAX_NODES) {
+    pathC[pathLen] = c;
+    pathT[pathLen] = (curLeg > 65000UL) ? 65000 : (unsigned int)curLeg;
+    pathK[pathLen] = (cornerCount > 255) ? 255 : (unsigned char)cornerCount;
+    pathLen++;
+  }
+}
+
+// Junction pe action ho gaya -> nayi seedhi line shuru
+void startLeg() {
+  cornerCount = 0;
+  legStart = millis();
+  legCaptured = false;
+}
+
+// ----------------- Path simplification (sabhi rules) -----------------
+// R=+90, L=-90, S=0, U=180.  "XUY" ka total angle = naya single move.
+// Stack method: purane String.replace jaisa hi result, par saath me time bhi sahi rehta hai.
+int turnAngle(char c) {
+  if (c == 'R') return 90;
+  if (c == 'S') return 0;
+  if (c == 'L') return 270;
+  if (c == 'U') return 180;
+  return -1;                   // 'E'
+}
+
+char angleToTurn(int a) {
+  a = a % 360;
+  if (a == 90)  return 'R';
+  if (a == 0)   return 'S';
+  if (a == 270) return 'L';
+  return 'U';
+}
+
+void simplifyPath() {
+  int m = 0;
+  for (int i = 0; i < pathLen; i++) {
+    pathC[m] = pathC[i];
+    pathT[m] = pathT[i];
+    pathK[m] = pathK[i];
+    m++;
+    while (m >= 3 && pathC[m - 2] == 'U') {
+      int a1 = turnAngle(pathC[m - 3]);
+      int a2 = turnAngle(pathC[m - 1]);
+      if (a1 < 0 || a2 < 0) break;
+      pathC[m - 3] = angleToTurn(a1 + 180 + a2);
+      // pathT[m-3] same rehta hai: us junction tak pahunchne wali line wahi hai
+      m -= 2;
+    }
+  }
+  pathLen = m;
+
+  for (int i = 0; i < pathLen; i++) {
+    Serial.print(pathC[i]);
+    Serial.print(':');
+    Serial.print(pathT[i]);
+    Serial.print('/');
+    Serial.print(pathK[i]);
+    Serial.print(' ');
+  }
+  Serial.println();
+}
+
+void calib() {
+  for (int i = 0; i < 5; i++) {
+    minValues[i] = analogRead(i);
+    maxValues[i] = analogRead(i);
+  }
+
+  // Time-based (FAST_ADC on karne pe bhi same spin hoga)
+  unsigned long t0 = millis();
+  while (millis() - t0 < CALIB_MS) {
+    motor1.drive(60);
+    motor2.drive(-60);
+
+    for (int i = 0; i < 5; i++) {
+      int v = analogRead(i);
+      if (v < minValues[i]) minValues[i] = v;
+      if (v > maxValues[i]) maxValues[i] = v;
+    }
+  }
+
+  for (int i = 0; i < 5; i++) {
+    threshold[i] = (minValues[i] + maxValues[i]) / 2;
+    Serial.print(threshold[i]);
+    Serial.print("   ");
+  }
+  Serial.println();
+
+  motor1.drive(0);
+  motor2.drive(0);
+}
+
+void checknode() {
+  lightsoff();
+  l = 0; r = 0; x = 0; y = 0; s = 0; u = 0; e = 0;
+  paths = 0;
+
+  if ((analogRead(0) > threshold[0]) &&
+      (analogRead(4) > threshold[4]) &&
+      (analogRead(2) > threshold[2])) {
+    u = 1;
+    botstraight();
+    delay(100);
+  }
+
+  if (u == 0) {
+    inJunction = true;         // junction cross karte waqt side branch pe steer/slow mat karo
+#if NEW_FT
+    unsigned long t0 = millis();
+    while (millis() - t0 < ftMs) {
+      PID();
+      if (analogRead(0) < threshold[0]) l = 1;
+      if (analogRead(4) < threshold[4]) r = 1;
+    }
+#else
+    int ftIter = ftIterNow;
+    for (int k = 0; k < ftIter; k++) {
+      PID();
+      if (analogRead(0) < threshold[0]) l = 1;
+      if (analogRead(4) < threshold[4]) r = 1;
+    }
+#endif
+    inJunction = false;
+
+    if (analogRead(2) < threshold[2]) s = 1;
+    // BUG FIX: pehle yahan threshold[3] tha, sensor 0 ke saath threshold[0] hona chahiye
+    if ((analogRead(0) < threshold[0]) &&
+        (analogRead(4) < threshold[4]) &&
+        (analogRead(2) < threshold[2])) e = 2;
+  }
+
+  paths = l + s + r;
+}
+
+void red() { digitalWrite(8, HIGH); }
+void blue() { digitalWrite(2, HIGH); }
+
+void lightsoff() {
+  digitalWrite(2, LOW);
+  digitalWrite(8, LOW);
+  digitalWrite(13, LOW);
+}
+
+void linefollow() {
+  paths = 0;
+  while (!abortRun &&
+         (analogRead(0) > threshold[0]) &&
+         (analogRead(4) > threshold[4]) &&
+         (analogRead(1) < threshold[1] ||
+          analogRead(2) < threshold[2] ||
+          analogRead(3) < threshold[3])) {
+    PID();
+  }
+  lightsoff();
+}
+
+// ----------------- Line position (5 sensors, calibrated) -----------------
+// Return: -2000 (line sensor 0 ke neeche) .. 0 (center) .. +2000 (sensor 4 ke neeche)
+// Purana error sirf sensor 1 aur 3 ka raw difference tha - resolution kam, isliye oscillation.
+int normSensor(int i) {
+  int raw = analogRead(i);
+  int range = maxValues[i] - minValues[i];
+  if (range < 1) range = 1;
+  long v = (long)(maxValues[i] - raw) * 1000 / range;   // white = 1000, black = 0
+  if (v < 0) v = 0;
+  if (v > 1000) v = 1000;
+  if (v < 80) v = 0;                                    // noise hatao
+  return (int)v;
+}
+
+int readLineError() {
+  int v[5];
+  for (int i = 0; i < 5; i++) v[i] = normSensor(i);
+
+  // FIX: Position sirf beech ke 3 sensors (1,2,3) se. Pehle 0 aur 4 bhi count hote the,
+  // to junction pe side branch dekh ke robot us taraf steer kar deta tha -> dry run kharab.
+  long sum = (long)v[1] + v[2] + v[3];
+  if (sum >= 300) {
+    long wsum = (long)v[1] * 1000 + (long)v[2] * 2000 + (long)v[3] * 3000;
+    int err = (int)(wsum / sum) - 2000;                 // -1000 .. +1000
+    lastError = err;
+    return err;
+  }
+  // Beech ke sensors pe line nahi: 0/4 se direction lo (sirf normal line-follow me)
+  if (!inJunction) {
+    if (v[0] > 300) { lastError = -2000; return -2000; }
+    if (v[4] > 300) { lastError =  2000; return  2000; }
+  }
+  return (lastError > 0) ? 2000 : -2000;
+}
+
+void PID() {
+  // Final run ke beech start button dabaya -> abort (restart ke liye)
+  if (runActive && digitalRead(9) == LOW) { abortRun = true; return; }
+
+  long target = (millis() < boostUntil) ? BOOST_SPEED : lfspeed;
+
+#if !NEW_PID
+  // ===== Purana PID (exact) =====
+  int oe = analogRead(1) - analogRead(3);
+  int pv = (int)(OLD_KP * oe + OLD_KD * (oe - previousError));
+  previousError = oe;
+  lsp = target - pv;
+  rsp = target + pv;
+  if (lsp > 255) lsp = 255;
+  if (lsp < 0)   lsp = 0;
+  if (rsp > 255) rsp = 255;
+  if (rsp < 0)   rsp = 0;
+  motor1.drive(rsp);
+  motor2.drive(lsp);
+  return;
+#endif
+
+  // ===== Naya PID =====
+  // Fixed rate pe PID - isse Kd loop speed pe depend nahi karta
+  unsigned long now = micros();
+  if (!pidReset && (now - lastPidUs < PID_DT_US)) return;
+  lastPidUs = now;
+
+  int error = readLineError();
+  if (pidReset) { previousError = error; pidReset = false; }   // turn ke baad D-kick nahi
+
+  float P = error;
+  float D = error - previousError;
+  previousError = error;
+  int PIDvalue = (int)(Kp * P + Kd * D);
+
+  // Base speed: (1) turn/start ke baad ramp, (2) line center se door ho to slow
+  // Junction cross karte waqt speed constant (taaki FT ki distance sahi rahe)
+  long base = target;
+  if (!inJunction) {
+    unsigned long el = millis() - rampStart;
+    if (el < RAMP_MS) {
+      long minSp = target * RAMP_MIN_PCT / 100;
+      base = minSp + (target - minSp) * (long)el / RAMP_MS;
+    }
+    base -= base * SLOW_PCT * (long)abs(error) / (100L * 2000L);
+  }
+
+  lsp = base - PIDvalue;
+  rsp = base + PIDvalue;
+
+  if (lsp > 255) lsp = 255;
+  if (lsp < 0)   lsp = 0;
+  if (rsp > 255) rsp = 255;
+  if (rsp < 0)   rsp = 0;
+
+  motor1.drive(rsp);
+  motor2.drive(lsp);
+}
+
+void reposition() {
+  lightsoff();
+
+  bool junction = (paths > 1);   // sirf asli junction record hota hai, simple corner nahi
+
+  if (e == 2) {
+    addNode('E');
+    endFound = 1;
+    motor1.brake();
+    motor2.brake();
+    botstop();
+    red();
+    return;
+  }
+
+  // RIGHT HAND RULE PRIORITY
+  else if (r == 1) {
+    if (junction) addNode('R');
+    else if (!runActive) cornerCount++;   // simple L-corner (dry run me gino)
+    botright();
+    if (junction) startLeg();
+  }
+
+  else if (s == 1) {
+    if (junction) { addNode('S'); startLeg(); }
+  }
+
+  else if (l == 1) {
+    if (junction) addNode('L');
+    else if (!runActive) cornerCount++;   // simple L-corner (dry run me gino)
+    botleft();
+    if (junction) startLeg();
+  }
+
+  else if (u == 1) {
+    addNode('U');
+    botuturn();
+    startLeg();
+  }
+  lightsoff();
+}
+
+// ----------------- Turns (fixed delay hata ke sensor-based) -----------------
+// dir = +1 -> right, -1 -> left  (purane code ke motor signs same hain)
+void turnTo(int dir, int spd) {
+  motor1.drive(dir * spd);
+  motor2.drive(-dir * spd);
+  unsigned long t0 = millis();
+
+  // 1) Agar center sensor abhi purani line pe hai (white), usse chhodne tak ghoomo
+  //    (purana: delay(150)/delay(250) - fixed time, speed badhao to galat ho jata)
+  while (analogRead(2) < threshold[2] && millis() - t0 < 400) {}
+
+  // 2) Nayi line (white) milne tak ghoomo
+  while (analogRead(2) > threshold[2] && millis() - t0 < 1500) {}
+
+  // 3) Active brake: chhota ulta pulse (purana: drive(0) + delay(50))
+  motor1.drive(-dir * spd);
+  motor2.drive(dir * spd);
+  delay(BRAKE_MS);
+  motor1.drive(0);
+  motor2.drive(0);
+
+  startRamp();     // turn ke baad speed dheere se badhegi + D reset
+}
+
+void startRamp() {
+  rampStart = millis();
+  pidReset = true;
+}
+
+#if NEW_TURNS
+void botleft()  { turnTo(-1, turnspeed); }
+void botright() { turnTo(+1, turnspeed); }
+void botuturn() { turnTo(-1, turnspeed); }   // purana uturn bhi left direction me ghoomta tha
+#else
+// ===== Purane turns (12s wala tarika) + speed knob =====
+// Blind delay purani speed (100) ke liye tha. Speed badhao to delay utna hi chhota.
+void oldTurn(int dir, int baseBlindMs) {
+  int spd = oldTurnSpeed;
+  unsigned long blind = (unsigned long)baseBlindMs * OLD_TURN_SPEED / spd;
+  motor1.drive(dir * spd);
+  motor2.drive(-dir * spd);
+  delay(blind);
+  while (analogRead(2) > threshold[2]) {
+    motor1.drive(dir * spd);
+    motor2.drive(-dir * spd);
+  }
+  if (runActive) {
+    motor1.brake();            // final run: line milte hi hard brake (ghoom ke aage na nikle)
+    motor2.brake();
+    delay(TURN_SETTLE_MS);
+  } else {
+    motor1.drive(0);           // dry run: bilkul purane jaisa
+    motor2.drive(0);
+    delay(50);
+  }
+  startRamp();
+}
+
+void botleft()  { oldTurn(-1, 150); }
+void botright() { oldTurn(+1, 250); }
+
+void botuturn() {
+  motor1.drive(-lfspeed);
+  motor2.drive(lfspeed);
+  delay(200);
+  while (analogRead(2) > threshold[2]) {
+    motor1.drive(-OLD_TURN_SPEED);
+    motor2.drive(OLD_TURN_SPEED);
+  }
+  motor1.drive(0);
+  motor2.drive(0);
+  delay(50);
+  startRamp();
+}
+#endif
+
+// Aage ki speed todne ke liye chhota reverse pulse
+void brakeForward() {
+#if NEW_TURNS
+  motor1.drive(-lfspeed);
+  motor2.drive(-lfspeed);
+  delay(BRAKE_MS);
+#else
+  botstop();                   // purana tarika
+  delay(50);
+#endif
+}
+
+void botstraight() {
+  motor1.drive(lfspeed);
+  motor2.drive(lfspeed);
+}
+
+void botstop() {
+  motor1.drive(0);
+  motor2.drive(0);
+}
